@@ -12,7 +12,14 @@ final class MockMediaItem: PickedMediaItem {
     let fileName: String
     let content: String?
     let delay: TimeInterval
+    /// The original video `loadOriginalVideo` writes, or `nil` when that path
+    /// does not apply to this item.
+    let originalVideo: (fileName: String, content: String)?
+    /// Whether `loadOriginalVideo` writes `originalVideo` and then reports
+    /// that it could not, like a write that fails partway.
+    let originalVideoFails: Bool
     private(set) var requestedTypes: [String] = []
+    private(set) var originalVideoRequests = 0
 
     static let loadError = NSError(domain: NSItemProvider.errorDomain, code: -1000)
 
@@ -22,8 +29,12 @@ final class MockMediaItem: PickedMediaItem {
         delay: TimeInterval = 0,
         assetIdentifier: String? = nil,
         suggestedName: String? = nil,
-        registeredTypeIdentifiers: [String] = ["public.jpeg"]
+        registeredTypeIdentifiers: [String] = ["public.jpeg"],
+        originalVideo: (fileName: String, content: String)? = nil,
+        originalVideoFails: Bool = false
     ) {
+        self.originalVideo = originalVideo
+        self.originalVideoFails = originalVideoFails
         self.fileName = fileName
         self.content = content
         self.delay = delay
@@ -53,5 +64,19 @@ final class MockMediaItem: PickedMediaItem {
             completion(url, nil)
             try? FileManager.default.removeItem(at: directory)
         }
+    }
+
+    func loadOriginalVideo(
+        into directory: URL,
+        completion: @escaping (URL?) -> Void
+    ) {
+        originalVideoRequests += 1
+        guard let originalVideo else {
+            completion(nil)
+            return
+        }
+        let url = directory.appendingPathComponent(originalVideo.fileName)
+        try? originalVideo.content.write(to: url, atomically: true, encoding: .utf8)
+        completion(originalVideoFails ? nil : url)
     }
 }

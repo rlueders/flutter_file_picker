@@ -15,9 +15,17 @@ struct PickLoader {
     ///
     /// The items load concurrently and may finish in any order, so the
     /// results are collected by index rather than appended as they arrive.
+    ///
+    /// With `fetchingOriginalVideo`, each video is first asked for its original
+    /// video file through `PickedMediaItem.loadOriginalVideo`, written straight
+    /// into its own subdirectory, and only loaded through `loadFile` when that
+    /// does not apply. The item provider re-renders slow-motion videos to
+    /// 30 fps even in `.current` mode, so this is how `.current` returns the
+    /// actual high-frame-rate file.
     func loadMedia(
         _ items: [PickedMediaItem],
         preferringCompatible: Bool,
+        fetchingOriginalVideo: Bool = false,
         queue: DispatchQueue = .main,
         completion: @escaping ([[String: Any]], [LoadFailure]) -> Void
     ) {
@@ -28,23 +36,12 @@ struct PickLoader {
 
         for (index, item) in items.enumerated() {
             group.enter()
-            // Loading the image or video itself, instead of any
-            // representation, keeps a Live Photo from bringing its whole
-            // bundle, paired video included (#2260).
-            let typeIdentifier = MediaRepresentation.typeIdentifier(
-                for: item.registeredTypeIdentifiers,
-                preferringCompatible: preferringCompatible)
-            item.loadFile(forTypeIdentifier: typeIdentifier) { url, error in
+
+            // Records the item's file, or why it could not be loaded, once.
+            let finish: (() throws -> URL) -> Void = { storedFile in
                 defer { group.leave() }
                 do {
-                    // Should `url` be missing without an error, still report a
-                    // failure rather than nothing.
-                    guard let url else {
-                        throw error ?? CocoaError(.fileReadUnknown)
-                    }
-                    // The file may be deleted when this returns, so it has to
-                    // be copied.
-                    var info = try fileInfo(for: store(url, copying: true))
+                    var info = try fileInfo(for: storedFile())
                     if let assetIdentifier = item.assetIdentifier {
                         info["assetIdentifier"] = assetIdentifier
                     }
@@ -55,6 +52,53 @@ struct PickLoader {
                     resolvedLock.lock()
                     failures.append(LoadFailure(index: index, error: error))
                     resolvedLock.unlock()
+                }
+            }
+
+            let loadRepresentation = {
+                // Loading the image or video itself, instead of any
+                // representation, keeps a Live Photo from bringing its whole
+                // bundle, paired video included (#2260).
+                let typeIdentifier = MediaRepresentation.typeIdentifier(
+                    for: item.registeredTypeIdentifiers,
+                    preferringCompatible: preferringCompatible)
+                item.loadFile(forTypeIdentifier: typeIdentifier) { url, error in
+                    finish {
+                        // Should `url` be missing without an error, still
+                        // report a failure rather than nothing.
+                        guard let url else {
+                            throw error ?? CocoaError(.fileReadUnknown)
+                        }
+                        // The file may be deleted when this returns, so it has
+                        // to be copied.
+                        return try store(url, copying: true)
+                    }
+                }
+            }
+
+            // Only videos have an original to fetch, so anything else skips
+            // the photo library lookup and the directory it would write into.
+            let isVideo = MediaRepresentation.mediaType(
+                in: item.registeredTypeIdentifiers
+            )?.conforms(to: .movie) ?? false
+            guard fetchingOriginalVideo, isVideo else {
+                loadRepresentation()
+                continue
+            }
+            // Looking the asset up in the photo library is synchronous, and
+            // this runs on the main queue when the picker finishes.
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let directoryURL = try? makeItemDirectory() else {
+                    loadRepresentation()
+                    return
+                }
+                item.loadOriginalVideo(into: directoryURL) { originalURL in
+                    guard let originalURL else {
+                        try? FileManager.default.removeItem(at: directoryURL)
+                        loadRepresentation()
+                        return
+                    }
+                    finish { originalURL }
                 }
             }
         }
@@ -153,21 +197,27 @@ struct PickLoader {
     /// Throws the file system error, such as a full disk, so the pick can
     /// report why the item could not be loaded.
     func store(_ sourceURL: URL, copying: Bool) throws -> URL {
-        let directoryURL = temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let destinationURL = directoryURL
+        let destinationURL = try makeItemDirectory()
             .appendingPathComponent(sourceURL.lastPathComponent)
 
-        try FileManager.default.createDirectory(
-            at: directoryURL,
-            withIntermediateDirectories: true
-        )
         if copying {
             try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
         } else {
             try FileManager.default.moveItem(at: sourceURL, to: destinationURL)
         }
         return destinationURL
+    }
+
+    /// Creates a new, uniquely named subdirectory of `temporaryDirectory` for
+    /// one picked item. See `store` for why each item gets its own.
+    func makeItemDirectory() throws -> URL {
+        let directoryURL = temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true
+        )
+        return directoryURL
     }
 
     /// Describes a stored file for Dart.

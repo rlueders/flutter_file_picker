@@ -11,12 +11,14 @@ struct PickLoaderTests {
 
     func loadMediaWithFailures(
         _ items: [MockMediaItem],
-        preferringCompatible: Bool = false
+        preferringCompatible: Bool = false,
+        fetchingOriginalVideo: Bool = false
     ) async -> ([[String: Any]], [LoadFailure]) {
         await withCheckedContinuation { continuation in
             loader.loadMedia(
                 items,
                 preferringCompatible: preferringCompatible,
+                fetchingOriginalVideo: fetchingOriginalVideo,
                 queue: .global()
             ) { loaded, failures in
                 continuation.resume(returning: (loaded, failures))
@@ -26,9 +28,14 @@ struct PickLoaderTests {
 
     func loadMedia(
         _ items: [MockMediaItem],
-        preferringCompatible: Bool = false
+        preferringCompatible: Bool = false,
+        fetchingOriginalVideo: Bool = false
     ) async -> [[String: Any]] {
-        await loadMediaWithFailures(items, preferringCompatible: preferringCompatible).0
+        await loadMediaWithFailures(
+            items,
+            preferringCompatible: preferringCompatible,
+            fetchingOriginalVideo: fetchingOriginalVideo
+        ).0
     }
 
     func names(_ loaded: [[String: Any]]) -> [String] {
@@ -50,6 +57,74 @@ struct PickLoaderTests {
             MockMediaItem(fileName: "c.jpeg", content: "c", delay: 0.1),
         ])
         #expect(names(loaded) == ["a.jpeg", "b.jpeg", "c.jpeg"])
+    }
+
+    // The item provider re-renders slow-motion video to 30 fps even in
+    // .current mode, so the original resource is written directly instead.
+    @Test("Original video is used instead of the item provider when available")
+    func originalVideo() async {
+        let item = MockMediaItem(
+            fileName: "render.mov", content: "30fps",
+            assetIdentifier: "ABC/L0/001",
+            registeredTypeIdentifiers: ["com.apple.quicktime-movie"],
+            originalVideo: ("IMG_0001.MOV", "240fps"))
+        let loaded = await loadMedia([item], fetchingOriginalVideo: true)
+        #expect(names(loaded) == ["IMG_0001.MOV"])
+        #expect(loaded.first.flatMap(content) == "240fps")
+        #expect(loaded.first?["assetIdentifier"] as? String == "ABC/L0/001")
+        #expect(item.requestedTypes.isEmpty)
+    }
+
+    @Test("Items without an original video fall back to the item provider")
+    func originalVideoFallback() async {
+        let loaded = await loadMedia([
+            MockMediaItem(fileName: "a.jpeg", content: "a"),
+            MockMediaItem(
+                fileName: "b.mov", content: "b",
+                registeredTypeIdentifiers: ["com.apple.quicktime-movie"],
+                originalVideo: ("B.MOV", "original")),
+        ], fetchingOriginalVideo: true)
+        #expect(names(loaded) == ["a.jpeg", "B.MOV"])
+        #expect(loaded.first.flatMap(content) == "a")
+    }
+
+    @Test("Original video is not fetched unless asked for")
+    func originalVideoOnlyWhenAsked() async {
+        let item = MockMediaItem(
+            fileName: "render.mov", content: "30fps",
+            registeredTypeIdentifiers: ["com.apple.quicktime-movie"],
+            originalVideo: ("IMG_0001.MOV", "240fps"))
+        let loaded = await loadMedia([item])
+        #expect(names(loaded) == ["render.mov"])
+        #expect(item.requestedTypes == ["com.apple.quicktime-movie"])
+    }
+
+    // A failed write may leave a partial file behind, which must not linger
+    // next to the copy loaded instead.
+    @Test("A failed original video is cleaned up before falling back")
+    func originalVideoFailureCleanup() async throws {
+        let item = MockMediaItem(
+            fileName: "render.mov", content: "30fps",
+            registeredTypeIdentifiers: ["com.apple.quicktime-movie"],
+            originalVideo: ("IMG_0001.MOV", "partial"),
+            originalVideoFails: true)
+        let loaded = await loadMedia([item], fetchingOriginalVideo: true)
+        #expect(names(loaded) == ["render.mov"])
+        #expect(loaded.first.flatMap(content) == "30fps")
+        #expect(item.originalVideoRequests == 1)
+        let directories = try FileManager.default.contentsOfDirectory(
+            atPath: loader.temporaryDirectory.path)
+        #expect(directories.count == 1)
+    }
+
+    @Test("Images never ask for an original video")
+    func originalVideoSkipsImages() async {
+        let item = MockMediaItem(
+            fileName: "a.jpeg", content: "a",
+            originalVideo: ("A.MOV", "video"))
+        let loaded = await loadMedia([item], fetchingOriginalVideo: true)
+        #expect(names(loaded) == ["a.jpeg"])
+        #expect(item.originalVideoRequests == 0)
     }
 
     @Test("Media that fails to load is dropped, the rest is kept")

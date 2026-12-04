@@ -188,8 +188,11 @@ final class IOSFilePickerHandler: NSObject,
 
         eventSink?(true)
         isLoadingPickedItems = true
-        loader.loadMedia(results, preferringCompatible: preferringCompatible) {
-            [weak self] loaded, failures in
+        loader.loadMedia(
+            results,
+            preferringCompatible: preferringCompatible,
+            fetchingOriginalVideo: assetRepresentationMode == .current
+        ) { [weak self] loaded, failures in
             guard let self else {
                 return
             }
@@ -495,6 +498,77 @@ extension PHPickerResult: PickedMediaItem {
     ) {
         itemProvider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
             completion(url, error)
+        }
+    }
+
+    /// Fetches a picked video's file via `PHAssetResource` instead of the
+    /// item provider, writing it once into `directory`, and calls
+    /// `completion` with the written file's URL, or `nil` whenever this path
+    /// does not apply, in which case the caller falls back to
+    /// `loadFileRepresentation`.
+    ///
+    /// This exists because `loadFileRepresentation` ignores
+    /// `PHPickerConfiguration.preferredAssetRepresentationMode.current` for
+    /// slow-motion videos: it always re-renders the slow-motion composition
+    /// into a 30 fps H.264 file, at roughly real-time speed
+    /// (https://developer.apple.com/forums/thread/693127). Reading the asset's
+    /// resource returns the actual high-frame-rate file. It needs
+    /// photo-library read access plus an asset identifier; the picker only
+    /// provides identifiers when initialized with a `PHPhotoLibrary`.
+    func loadOriginalVideo(
+        into directory: URL,
+        completion: @escaping (URL?) -> Void
+    ) {
+        guard let assetIdentifier else {
+            completion(nil)
+            return
+        }
+
+        let authStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard authStatus == .authorized || authStatus == .limited else {
+            completion(nil)
+            return
+        }
+
+        guard let asset = PHAsset.fetchAssets(
+            withLocalIdentifiers: [assetIdentifier], options: nil
+        ).firstObject, asset.mediaType == .video else {
+            completion(nil)
+            return
+        }
+
+        let resources = PHAssetResource.assetResources(for: asset)
+        let original = resources.first(where: { $0.type == .video })
+        // Slow-motion is stored as an adjustment, so a slow-mo capture has a
+        // .fullSizeVideo resource — the rendered 30 fps H.264 bake this whole
+        // path exists to avoid, and Photos may spend minutes generating it.
+        // For high-frame-rate assets always take the original .video resource;
+        // for anything else prefer the edited render when one exists so
+        // `.current` keeps meaning "what the library currently shows".
+        let isHighFrameRate = asset.mediaSubtypes.contains(.videoHighFrameRate)
+        guard let resource = isHighFrameRate
+            ? original
+            : resources.first(where: { $0.type == .fullSizeVideo }) ?? original
+        else {
+            completion(nil)
+            return
+        }
+
+        // An edited render is named after the edit, such as
+        // "FullSizeRender.mov", so name the file after the original and keep
+        // only the extension of the resource that is written.
+        let baseName = ((original ?? resource).originalFilename as NSString)
+            .deletingPathExtension
+        let pathExtension = (resource.originalFilename as NSString).pathExtension
+        let fileName = pathExtension.isEmpty ? baseName : "\(baseName).\(pathExtension)"
+        let destinationURL = directory.appendingPathComponent(fileName)
+
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        PHAssetResourceManager.default().writeData(
+            for: resource, toFile: destinationURL, options: options
+        ) { error in
+            completion(error == nil ? destinationURL : nil)
         }
     }
 }

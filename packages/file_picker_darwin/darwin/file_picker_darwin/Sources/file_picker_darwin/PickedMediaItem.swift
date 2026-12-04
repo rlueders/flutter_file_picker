@@ -19,4 +19,22 @@ protocol PickedMediaItem {
     func loadFile(
         forTypeIdentifier typeIdentifier: String,
         completion: @escaping (URL?, Error?) -> Void)
+    /// Writes the item's original video file into `directory`, bypassing the
+    /// item provider, and calls `completion` with the written file's URL, or
+    /// with `nil` when this does not apply, in which case the caller loads
+    /// the item through `loadFile` instead.
+    ///
+    /// The default implementation always calls back with `nil`.
+    func loadOriginalVideo(
+        into directory: URL,
+        completion: @escaping (URL?) -> Void)
+}
+
+extension PickedMediaItem {
+    func loadOriginalVideo(
+        into directory: URL,
+        completion: @escaping (URL?) -> Void
+    ) {
+        completion(nil)
+    }
 }
